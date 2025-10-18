@@ -1,20 +1,44 @@
 # app/api.py
+from __future__ import annotations
+
 import os
 import re
-import httpx
-from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel
-from dotenv import load_dotenv
-from typing import Optional, List, Dict
-# --- add near imports ---
-from fastapi import Request, Depends, HTTPException
 import secrets
+from typing import Optional, List, Dict
 
-PREMIUM_USERS = {"joel": "supersecret"}  # demo only
-sessions = {}  # token -> user_id
+import httpx
+from dotenv import load_dotenv
+from fastapi import APIRouter, HTTPException, Request, Depends
+from pydantic import BaseModel
 
+# ----------------------------------
+# Setup
+# ----------------------------------
+router = APIRouter()
+
+load_dotenv()
+PERPLEXITY_API_KEY = os.getenv("PERPLEXITY_API_KEY")
+PERPLEXITY_MODEL = os.getenv("PERPLEXITY_MODEL", "sonar-reasoning-pro")
+PERPLEXITY_CHAT_URL = "https://api.perplexity.ai/chat/completions"
+
+# Demo-only auth (replace with real user store)
+PREMIUM_USERS: Dict[str, str] = {"joel": "supersecret"}  # username -> password
+sessions: Dict[str, str] = {}  # token -> user_id
+
+# In-memory conversation store: user_id -> list[{"role": "...", "content": "..."}]
+conversations: Dict[str, List[Dict[str, str]]] = {}
+
+# Rolling window config
+MAX_TURNS = 8            # keep last N message pairs (user+assistant)
+MAX_INPUT_CHARS = 15000  # safety cap for outbound request size
+
+
+# ----------------------------------
+# Auth helpers
+# ----------------------------------
 def make_token() -> str:
     return secrets.token_urlsafe(32)
+
 
 def require_auth(request: Request) -> str:
     auth = request.headers.get("Authorization", "")
@@ -26,54 +50,42 @@ def require_auth(request: Request) -> str:
         raise HTTPException(status_code=401, detail="Invalid or expired session token")
     return user_id
 
+
+# ----------------------------------
+# Schemas
+# ----------------------------------
 class LoginRequest(BaseModel):
     username: str
     password: str
 
-@router.post("/login")
-async def login(req: LoginRequest):
-    if PREMIUM_USERS.get(req.username) != req.password:
-        raise HTTPException(status_code=401, detail="Invalid credentials")
-    token = make_token()
-    sessions[token] = req.username
-    return {"token": token, "user_id": req.username}
-
-# Protect your existing endpoints:
-@router.post("/query")
-async def process_query(request: Request, body: QueryRequest):
-    authed_user = require_auth(request)
-    # ...use authed_user instead of body.user_id...
-
-
-load_dotenv()
-router = APIRouter()
-
-PERPLEXITY_API_KEY = os.getenv("PERPLEXITY_API_KEY")
-PERPLEXITY_MODEL = os.getenv("PERPLEXITY_MODEL", "sonar-reasoning-pro")
-PERPLEXITY_CHAT_URL = "https://api.perplexity.ai/chat/completions"
-
-# In-memory conversation store: user_id -> list[{"role": "user"|"assistant"|"system", "content": str}]
-conversations: Dict[str, List[Dict[str, str]]] = {}
-
-# Rolling window config (keeps prompts small + fast)
-MAX_TURNS = 8            # keep last N message pairs (user+assistant). Adjust if needed.
-MAX_INPUT_CHARS = 15000  # safety cap for outbound request size
 
 class QueryRequest(BaseModel):
-    user_id: str
+    # user_id is determined from the Bearer token
     query: str
     memory_enabled: Optional[bool] = False
+
 
 class ResetRequest(BaseModel):
     user_id: str
 
+
+# ----------------------------------
+# Utils
+# ----------------------------------
 def strip_think(text: str) -> str:
     if not isinstance(text, str):
         return text
+    # remove hidden chain-of-thought tags
     text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL | re.IGNORECASE)
-    # strip trailing numeric citations like [1][2]
+    # remove inline numeric citations like [1], [12]
+    text = re.sub(r"\[\d+\]", "", text)
+    # also clean any leftover trailing citation blocks
     text = re.sub(r"(?:\s*\[\d+\])+\s*$", "", text).strip()
+    # collapse extra whitespace from removals
+    text = re.sub(r"\s{2,}", " ", text)
     return text
+
+
 
 def build_messages(user_id: str, user_query: str, use_memory: bool) -> List[Dict[str, str]]:
     """
@@ -92,7 +104,7 @@ def build_messages(user_id: str, user_query: str, use_memory: bool) -> List[Dict
     if use_memory:
         history = conversations.get(user_id, [])
         # Keep only last MAX_TURNS*2 messages (user+assistant per turn). System is separate.
-        truncated = history[-(MAX_TURNS*2):] if len(history) > (MAX_TURNS*2) else history
+        truncated = history[-(MAX_TURNS * 2):] if len(history) > (MAX_TURNS * 2) else history
         msgs.extend(truncated)
 
     # Append the new user message
@@ -111,15 +123,31 @@ def build_messages(user_id: str, user_query: str, use_memory: bool) -> List[Dict
 
     return msgs
 
+
+# ----------------------------------
+# Routes
+# ----------------------------------
+@router.post("/login")
+async def login(req: LoginRequest):
+    if PREMIUM_USERS.get(req.username) != req.password:
+        raise HTTPException(status_code=401, detail="Invalid credentials")
+    token = make_token()
+    sessions[token] = req.username
+    return {"token": token, "user_id": req.username}
+
+
 @router.post("/query")
-async def process_query(request: QueryRequest):
-    if not request.query or not request.query.strip():
+async def process_query(
+    body: QueryRequest,
+    user_id: str = Depends(require_auth),
+):
+    if not body.query or not body.query.strip():
         raise HTTPException(status_code=400, detail="Query cannot be empty")
     if not PERPLEXITY_API_KEY:
         raise HTTPException(status_code=500, detail="Server misconfiguration: missing PERPLEXITY_API_KEY")
 
     # Build chat messages
-    messages = build_messages(request.user_id, request.query.strip(), request.memory_enabled)
+    messages = build_messages(user_id, body.query.strip(), body.memory_enabled)
 
     headers = {
         "Authorization": f"Bearer {PERPLEXITY_API_KEY}",
@@ -155,16 +183,18 @@ async def process_query(request: QueryRequest):
     clean = strip_think(content)
 
     # Update memory if enabled: append user + assistant messages
-    if request.memory_enabled:
-        conv = conversations.get(request.user_id, [])
-        conv.append({"role": "user", "content": request.query.strip()})
+    if body.memory_enabled:
+        conv = conversations.get(user_id, [])
+        conv.append({"role": "user", "content": body.query.strip()})
         conv.append({"role": "assistant", "content": clean})
         # Keep only last MAX_TURNS*2 messages
-        conversations[request.user_id] = conv[-(MAX_TURNS*2):]
+        conversations[user_id] = conv[-(MAX_TURNS * 2):]
 
     return {"response": clean}
 
+
 @router.post("/reset")
-async def reset_memory(req: ResetRequest):
+async def reset_memory(req: ResetRequest, _user_id: str = Depends(require_auth)):
+    # Optionally, you could enforce that req.user_id == _user_id.
     conversations.pop(req.user_id, None)
     return {"status": "ok", "message": f"Memory cleared for user_id={req.user_id}"}

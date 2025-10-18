@@ -1,109 +1,144 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import MemoryToggle from "./components/MemoryToggle";
 import QueryInput from "./components/QueryInput";
 import ResponseDisplay from "./components/ResponseDisplay";
 import LoadingIndicator from "./components/LoadingIndicator";
+
+const API_BASE = "/api"; // via Vite proxy
 
 export default function App() {
   // === STATE ===
   const [memoryEnabled, setMemoryEnabled] = useState(false);
   const [response, setResponse] = useState("");
   const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
 
-  // login + persistence
-  const [userId, setUserId] = useState(() => localStorage.getItem("userId") || "");
+  // auth state
+  const [userId, setUserId] = useState(() => localStorage.getItem("userId") || "joel");
   const [password, setPassword] = useState("");
-  const [loggedIn, setLoggedIn] = useState(() => localStorage.getItem("loggedIn") === "true");
+  const [token, setToken] = useState(() => localStorage.getItem("token") || "");
+  const [loggedIn, setLoggedIn] = useState(() => !!localStorage.getItem("token"));
   const [rememberMe, setRememberMe] = useState(true);
-  const [isSignup, setIsSignup] = useState(false);
+  const [isSignup, setIsSignup] = useState(false); // UI only; backend has fixed demo users
 
-  // === LOGIN ===
-  const handleLogin = () => {
-    const defaultUsers = [
-      { username: "joel", password: "supersecret" },
-      { username: "umashankar", password: "dreamcode" },
-    ];
+  useEffect(() => {
+    // if we have a token at load, consider logged in
+    if (token) setLoggedIn(true);
+  }, [token]);
 
-    const storedUsers = JSON.parse(localStorage.getItem("users")) || [];
-    const allUsers = [...defaultUsers, ...storedUsers];
-
-    const user = allUsers.find(
-      (u) => u.username === userId && u.password === password
-    );
-
-    if (user) {
+  // === LOGIN (real backend) ===
+  const handleLogin = async () => {
+    setError("");
+    try {
+      const res = await fetch(`${API_BASE}/login`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username: userId, password }),
+      });
+      if (!res.ok) {
+        const det = await res.json().catch(() => ({}));
+        throw new Error(det.detail || "Login failed");
+      }
+      const data = await res.json();
+      setToken(data.token);
       setLoggedIn(true);
       if (rememberMe) {
-        localStorage.setItem("loggedIn", "true");
-        localStorage.setItem("userId", user.username);
+        localStorage.setItem("token", data.token);
+        localStorage.setItem("userId", data.user_id);
       }
-    } else {
-      alert("❌ Invalid username or password");
+      setPassword("");
+    } catch (e) {
+      setError(e.message || "Login failed");
     }
   };
 
-  // === SIGNUP ===
+  // (Optional) SIGNUP UI remains, but backend won’t create users; keep local for UX only
   const handleSignup = () => {
-    const storedUsers = JSON.parse(localStorage.getItem("users")) || [];
-
-    if (storedUsers.some((u) => u.username === userId)) {
-      alert("⚠️ Username already exists!");
-      return;
-    }
-
-    const newUser = { username: userId, password };
-    storedUsers.push(newUser);
-    localStorage.setItem("users", JSON.stringify(storedUsers));
-
-    alert("✅ Account created successfully! You can now log in.");
+    alert("Signup UI is demo-only. Backend accepts demo users like joel/supersecret.");
     setIsSignup(false);
-    setUserId("");
-    setPassword("");
   };
 
   // === LOGOUT ===
   const handleLogout = () => {
-    localStorage.removeItem("loggedIn");
-    localStorage.removeItem("userId");
+    localStorage.removeItem("token");
+    // keep userId for convenience
+    setToken("");
     setLoggedIn(false);
     setResponse("");
+    setError("");
   };
 
   // === QUERY ===
   async function handleQuery(query) {
     setLoading(true);
     setResponse("");
+    setError("");
+
+    if (!token) {
+      setLoading(false);
+      setError("Please sign in first.");
+      return;
+    }
 
     try {
-      let memoryMap = JSON.parse(localStorage.getItem("userMemories") || "{}");
-      let userMemory = memoryMap[userId] || "";
-
-      const res = await fetch("/api/query", {
+      const res = await fetch(`${API_BASE}/query`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
         body: JSON.stringify({
-          user_id: userId,
           query,
           memory_enabled: memoryEnabled,
         }),
       });
 
-      const data = await res.json();
-      const newResponse = data.response;
-
-      // ✅ Save memory per user
-      if (memoryEnabled) {
-        userMemory = `${userMemory}\nUser: ${query}\nAssistant: ${newResponse}`;
-        memoryMap[userId] = userMemory;
-        localStorage.setItem("userMemories", JSON.stringify(memoryMap));
+      if (res.status === 401) {
+        setError("Session expired or unauthorized. Please sign in again.");
+        handleLogout();
+        return;
+      }
+      if (!res.ok) {
+        const det = await res.json().catch(() => ({}));
+        throw new Error(det.detail || `Request failed (${res.status})`);
       }
 
-      setResponse(newResponse);
+      const data = await res.json();
+      setResponse(data.response || "");
     } catch (err) {
-      setResponse("⚠️ Request failed. Please check console or backend.");
       console.error(err);
+      setError(err.message || "Request failed");
+      setResponse("⚠️ Request failed. Check console or backend.");
     } finally {
       setLoading(false);
+    }
+  }
+
+  // === SERVER-SIDE MEMORY RESET ===
+  async function handleServerReset() {
+    setError("");
+    if (!token) return setError("Please sign in first.");
+    try {
+      const res = await fetch(`${API_BASE}/reset`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ user_id: userId }),
+      });
+      if (res.status === 401) {
+        setError("Session expired. Please sign in again.");
+        handleLogout();
+        return;
+      }
+      if (!res.ok) {
+        const det = await res.json().catch(() => ({}));
+        throw new Error(det.detail || `Reset failed (${res.status})`);
+      }
+      alert("🧹 Server memory cleared for this user!");
+    } catch (e) {
+      setError(e.message || "Reset failed");
     }
   }
 
@@ -122,7 +157,6 @@ export default function App() {
           </div>
           <p className="tagline">“Smarter conversations. Better memory.”</p>
 
-
           <input
             className="login-input"
             placeholder="Username"
@@ -137,9 +171,7 @@ export default function App() {
             onChange={(e) => setPassword(e.target.value)}
           />
 
-          {isSignup && (
-            <p className="tagline">Create your premium PerplexityX account.</p>
-          )}
+          {isSignup && <p className="tagline">Demo-only signup UI.</p>}
 
           <label className="remember-wrap">
             <input
@@ -165,6 +197,8 @@ export default function App() {
               ? "Already have an account? Sign in"
               : "Don’t have an account? Sign up"}
           </p>
+
+          {error && <p style={{ color: "#b00020", marginTop: 12 }}>Error: {error}</p>}
         </div>
       </div>
     );
@@ -187,26 +221,24 @@ export default function App() {
         </button>
       </header>
 
-      {/* === Memory Toggle + Clear Button === */}
+      {/* === Memory Toggle + Server Reset Button === */}
       <div className="memory-row">
         <MemoryToggle enabled={memoryEnabled} onToggle={setMemoryEnabled} />
 
-        <button
-          className="clear-memory-btn"
-          onClick={() => {
-            const memoryMap = JSON.parse(localStorage.getItem("userMemories") || "{}");
-            delete memoryMap[userId];
-            localStorage.setItem("userMemories", JSON.stringify(memoryMap));
-            alert("🧹 Memory cleared for this user!");
-          }}
-        >
+        <button className="clear-memory-btn" onClick={handleServerReset}>
           <span className="memory-icon">🧠</span>
-          Clear Memory
+          Clear Server Memory
         </button>
       </div>
 
       <QueryInput onSubmit={handleQuery} />
       {loading ? <LoadingIndicator /> : <ResponseDisplay text={response} />}
+
+      {error && (
+        <div style={{ marginTop: 12, color: "#b00020" }}>
+          <b>Error:</b> {error}
+        </div>
+      )}
     </div>
   );
 }
